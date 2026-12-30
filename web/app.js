@@ -1538,13 +1538,19 @@ async function showAcGroup(groupId) {
       );
       affinity.append(row);
     }
+    const journal = el("div", "ac-self-block");
+    for (const entry of detail.journal.slice().reverse()) {
+      const item = el("div", "ac-diary");
+      item.append(el("span", "mono ac-dim", entry.day.slice(5)), el("p", "ac-prose", entry.text));
+      journal.append(item);
+    }
     summary.replaceWith(acSection("话题摘要", textBlock(detail.summary, "还没有摘要。")));
     live.replaceChildren(
       acSection("最近的消息", detail.messages.length ? messages : textBlock("", "还没有消息。")),
       acSection("悬着的事", detail.threads.length ? threads : textBlock("", "没有。")),
       acSection("好感前 5", detail.affinity.length ? affinity : textBlock("", "还没有。")),
       acSection(`群里的她${detail.digested_until ? `（整理到 ${detail.digested_until}）` : ""}`, textBlock(detail.persona_group, "还没整理过。")),
-      acSection("观察日记", textBlock(detail.journal.slice().reverse().join("\n"), "还没有。")),
+      acSection("观察日记", detail.journal.length ? journal : textBlock("", "还没有。")),
       acSection(`群志${detail.notes_until_ms ? `（整理到 ${monthDay(detail.notes_until_ms)}）` : ""}`, textBlock(detail.notes, "还没有。")),
       el("p", "ac-note", detail.episodes_until_ms ? `分段整理读到 ${formatTime(detail.episodes_until_ms, false)}` : "分段整理还没开始"),
     );
