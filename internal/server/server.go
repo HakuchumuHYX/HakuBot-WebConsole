@@ -180,6 +180,8 @@ func (s *Server) downloadDiagnostic(
 	s.servePayload(writer, payload, false)
 }
 
+const maxPayloadBytes = 64 << 20
+
 // servePayload decompresses fully before writing anything; reading to EOF
 // checks the gzip CRC, so a corrupt payload never leaks partially.
 func (s *Server) servePayload(
@@ -192,9 +194,18 @@ func (s *Server) servePayload(
 		s.internalError(writer, "open diagnostic payload", err)
 		return
 	}
-	content, err := io.ReadAll(reader)
+	defer reader.Close()
+	content, err := io.ReadAll(io.LimitReader(reader, maxPayloadBytes+1))
 	if err != nil {
 		s.internalError(writer, "read diagnostic payload", err)
+		return
+	}
+	if len(content) > maxPayloadBytes {
+		s.internalError(
+			writer,
+			"read diagnostic payload",
+			errors.New("decompressed payload exceeds size limit"),
+		)
 		return
 	}
 

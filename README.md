@@ -56,7 +56,7 @@ autochat（`HakuBot-autochat/plugins/nyaturingtest`）也用这个库，但和 b
 - 当前状态只在 autochat 内存里，WebConsole 用 `autochat_url`、`autochat_token` 每 5 秒拉一次，
   转发时原样透传，不解析内容。连不上时只在连上和断开时各记一条日志，页面显示最后一份快照。
 
-这三张表、`diagnostic_logs` 的列要和 autochat 的 `webconsole_store.py` 同步修改。
+这三张表、`diagnostic_logs` 的列要和 autochat 的 `webconsole/store.go` 同步修改。
 autochat 启动时判断一次：库打不开或缺表就只打一条警告、不写库，聊天不受影响。所以升级时要先启动
 WebConsole 建表，再重启 autochat。「响应记录」和顶部 24 小时图只有 HakuBot。
 
@@ -117,7 +117,7 @@ cp config.example.json config.json
   "database_path": "/var/lib/hakubot-webconsole/webconsole.db",
   "public_origin": "https://console.example.com",
   "retention_days": 90,
-  "autochat_url": "http://127.0.0.1:12450",
+  "autochat_url": "http://127.0.0.1:12452",
   "autochat_token": "CHANGE_ME"
 }
 ```
@@ -130,7 +130,7 @@ cp config.example.json config.json
 | `database_path` | SQLite 文件的绝对路径 |
 | `public_origin` | 浏览器实际访问的 HTTPS Origin（非 443 端口要带上端口）；清理接口只接受这个 Origin 发起的请求 |
 | `retention_days` | 自动保留天数；`0` 表示关闭自动清理，同样作用于 Autochat 的三张表 |
-| `autochat_url` | autochat 的 NoneBot 地址 |
+| `autochat_url` | autochat 的 WebConsole API 监听地址（默认 `http://127.0.0.1:12452`） |
 | `autochat_token` | 和 autochat 的 `console_token` 相同 |
 
 程序只读取当前工作目录下的 `config.json`，systemd 模板通过 `WorkingDirectory` 指定工作目录。

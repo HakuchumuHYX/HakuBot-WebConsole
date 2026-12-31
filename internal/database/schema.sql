@@ -3,7 +3,6 @@
 
 PRAGMA auto_vacuum = INCREMENTAL;
 PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
 
 CREATE TABLE IF NOT EXISTS response_events (
     id INTEGER PRIMARY KEY,
@@ -79,8 +78,8 @@ CREATE TABLE IF NOT EXISTS host_metrics (
 ) STRICT;
 
 -- The autochat_* tables are written by the autochat process and only read
--- and cleaned up here. One row per generate_json including its retries, or
--- per embedding, rerank and web search request.
+-- and cleaned up here. One row per LLM call (including retries), or per
+-- embedding, rerank, image generation and web search request.
 CREATE TABLE IF NOT EXISTS autochat_llm_calls (
     id INTEGER PRIMARY KEY,
     created_at_ms INTEGER NOT NULL,
@@ -135,9 +134,12 @@ CREATE INDEX IF NOT EXISTS idx_diagnostic_logs_level_created
 
 CREATE INDEX IF NOT EXISTS idx_autochat_llm_calls_created
     ON autochat_llm_calls(created_at_ms DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_autochat_llm_calls_errors
+    ON autochat_llm_calls(created_at_ms DESC, id DESC)
+    WHERE ok = 0;
 CREATE INDEX IF NOT EXISTS idx_autochat_looks_created
     ON autochat_looks(created_at_ms DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_autochat_looks_group_created
-    ON autochat_looks(group_id, created_at_ms DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_autochat_looks_group_id
+    ON autochat_looks(group_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_autochat_maintenance_started
     ON autochat_maintenance_runs(started_at_ms DESC, id DESC);

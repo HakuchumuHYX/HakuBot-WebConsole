@@ -151,7 +151,7 @@ func (r *Repository) AutochatHistory(
 	if err := r.db.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM diagnostic_logs
 		WHERE created_at_ms >= ?
-		  AND (plugin_name = 'nyaturingtest' OR plugin_name LIKE 'autochat/%')`,
+		  AND plugin_name = 'nyaturingtest'`,
 		nowMS-24*hourMS,
 	).Scan(&history.Warnings24h); err != nil {
 		return AutochatHistory{}, fmt.Errorf("count autochat warnings: %w", err)

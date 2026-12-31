@@ -4,6 +4,7 @@ const state = {
   events: [],
   eventCursor: "",
   eventSignature: "",
+  eventsPaginated: false,
   knownEventIds: new Set(),
   diagnosticSignature: "",
   pulseSignature: "",
@@ -11,6 +12,11 @@ const state = {
   previewCutoff: 0,
   refreshInFlight: false,
   refreshErrorShown: false,
+  dialogSeq: 0,
+  rawSeq: 0,
+  lastDiagnosticsAt: 0,
+  lastSystemHistoryAt: 0,
+  lastFiltersAt: 0,
   systemWindow: "1h",
   systemHistory: null,
   autochat: { status: null, activity: null, activityMs: 0, history: null, runs: [] },
@@ -259,20 +265,22 @@ function renderEventSummary(stats) {
   if (stats.warning) summary.append("，", el("b", "warn", `带警告 ${stats.warning}`));
 }
 
-// A refresh reloads every page already shown, so "load more" survives the
-// 3-second refresh; unchanged results skip the DOM rebuild.
-async function loadEvents({ append = false } = {}) {
+// Once the viewer pages deeper into history, pause auto-refresh of the event
+// list so older rows are never truncated back to the 200-row API cap.
+async function loadEvents({ append = false, auto = false } = {}) {
+  if (auto && state.eventsPaginated) return;
   const params = eventParams();
   if (append) {
     params.set("limit", "50");
     params.set("cursor", state.eventCursor);
   } else {
-    params.set("limit", String(Math.min(200, Math.max(50, state.events.length))));
+    params.set("limit", "50");
   }
   const [page, stats] = await Promise.all([
     api(`/api/events?${params}`).then(response => response.json()),
     append ? null : api(`/api/stats?${params}`).then(response => response.json()),
   ]);
+  state.eventsPaginated = append;
   state.events = append ? state.events.concat(page.items || []) : (page.items || []);
   state.eventCursor = page.next_cursor || "";
   if (stats) renderEventSummary(stats);
@@ -285,6 +293,7 @@ async function loadEvents({ append = false } = {}) {
 function resetEvents() {
   state.events = [];
   state.eventCursor = "";
+  state.eventsPaginated = false;
   state.knownEventIds = new Set();
   const form = $("#event-filters");
   $("#reset-event-filters").hidden = form.elements.quick_time.value === "24h"
@@ -322,7 +331,13 @@ function setRaw(parts) {
   tabs.firstChild.click();
 }
 
+function isDialogCurrent(seq) {
+  return seq === state.dialogSeq && $("#detail-dialog").open;
+}
+
 async function loadRaw(path) {
+  const seq = ++state.rawSeq;
+  const dialogSeq = state.dialogSeq;
   const target = $("#raw-content");
   const download = $("#download-raw");
   download.href = path;
@@ -331,6 +346,7 @@ async function loadRaw(path) {
   target.textContent = "正在加载…";
   try {
     const text = await (await api(path)).text();
+    if (seq !== state.rawSeq || dialogSeq !== state.dialogSeq) return;
     try {
       target.textContent = JSON.stringify(JSON.parse(text), null, 2);
     } catch (_) {
@@ -338,12 +354,15 @@ async function loadRaw(path) {
     }
     $("#copy-raw").hidden = false;
   } catch (error) {
+    if (seq !== state.rawSeq || dialogSeq !== state.dialogSeq) return;
     target.textContent = `加载失败：${error.message}`;
   }
 }
 
 async function showEventDetail(id) {
+  const seq = ++state.dialogSeq;
   const detail = await (await api(`/api/events/${id}`)).json();
+  if (seq !== state.dialogSeq) return;
   $("#detail-custom").replaceChildren();
   $("#detail-title").textContent = detail.plugin_name || detail.module_name || "未知插件";
   const tag = $("#detail-tag");
@@ -380,10 +399,11 @@ async function showEventDetail(id) {
     ? [["input", "完整输入"], ["output", "完整输出"], ["logs", "完整日志"]]
       .map(([part, label]) => ({ label, path: `/api/events/${id}/raw/${part}` }))
     : []);
-  $("#detail-dialog").showModal();
+  if (!$("#detail-dialog").open) $("#detail-dialog").showModal();
 }
 
 function showDiagnosticDetail(group, occurrence) {
+  state.dialogSeq++;
   $("#detail-custom").replaceChildren();
   $("#detail-title").textContent = group.plugin_name || "系统";
   const tag = $("#detail-tag");
@@ -395,7 +415,7 @@ function showDiagnosticDetail(group, occurrence) {
     ["Logger", group.logger_name, true],
   ]);
   setRaw([{ label: "完整日志", path: `/api/diagnostics/${occurrence.id}` }]);
-  $("#detail-dialog").showModal();
+  if (!$("#detail-dialog").open) $("#detail-dialog").showModal();
 }
 
 /* Diagnostics, grouped by message */
@@ -461,8 +481,17 @@ function issueItem(group, maxCount) {
   return row;
 }
 
-async function loadDiagnostics() {
+const SLOW_REFRESH_MS = 30000;
+const FILTER_REFRESH_MS = 60000;
+
+async function loadDiagnostics({ auto = false } = {}) {
+  const range = $("#diagnostic-filters").elements.quick_time.value;
+  if (auto && (range === "30d" || range === "all") && Date.now() - state.lastDiagnosticsAt < SLOW_REFRESH_MS) {
+    $$("#diagnostic-list .issue-when").forEach(item => { item.textContent = relativeTime(Number(item.dataset.ms)); });
+    return;
+  }
   const data = await (await api(`/api/diagnostics/groups?${diagnosticParams()}`)).json();
+  state.lastDiagnosticsAt = Date.now();
   const summary = $("#diagnostic-summary");
   if (data.total) {
     summary.replaceChildren(
@@ -485,12 +514,19 @@ async function loadDiagnostics() {
 
 /* Header, filters, storage */
 
+function syncSelectOptions(select, values) {
+  const existing = new Set([...select.options].map(option => option.value));
+  for (const value of values || []) {
+    if (!existing.has(value)) select.add(new Option(value, value));
+  }
+}
+
 async function loadFilters() {
   const data = await (await api("/api/filters")).json();
-  const groups = $('#event-filters select[name="group_id"]');
-  for (const value of data.groups || []) groups.add(new Option(value, value));
+  state.lastFiltersAt = Date.now();
+  syncSelectOptions($('#event-filters select[name="group_id"]'), data.groups);
   for (const select of $$('select[name="plugin"]')) {
-    for (const value of data.plugins || []) select.add(new Option(value, value));
+    syncSelectOptions(select, data.plugins);
   }
 }
 
@@ -706,8 +742,11 @@ function niceNetCeiling(value) {
   return ceiling;
 }
 
-async function loadSystemHistory() {
+async function loadSystemHistory({ auto = false } = {}) {
+  const slow = state.systemWindow === "6h" || state.systemWindow === "24h" || state.systemWindow === "7d";
+  if (auto && slow && Date.now() - state.lastSystemHistoryAt < SLOW_REFRESH_MS) return;
   const data = await (await api(`/api/system/history?window=${state.systemWindow}`)).json();
+  state.lastSystemHistoryAt = Date.now();
   state.systemHistory = data;
   renderCharts();
 }
@@ -851,9 +890,11 @@ const MODE_LABELS = { free: "有空", busy: "在忙", away: "放下手机", slee
 const SOURCE_LABELS = { due: "到点定的", chat: "聊天时定的", called: "被叫到", start: "启动时定的" };
 const LLM_LABELS = {
   chat: "Chat", feedback: "Feedback", background: "Background",
-  embedding: "Embedding", rerank: "Rerank", web_search: "联网搜索",
+  image: "生图", embedding: "Embedding", rerank: "Rerank", web_search: "联网搜索",
 };
 const LLM_ORDER = Object.keys(LLM_LABELS);
+const JARGON_INITIAL_LIMIT = 20;
+const JARGON_STATUS_LABELS = { confirmed: ["已确认", "success"], tentative: ["待确认", "plain"] };
 const TRIGGER_LABELS = { relevant: "被点名", conversation: "接话", poke: "被戳", rhythm: "按节奏" };
 const QUIET_AFTER_MS = 15 * 60000;
 const MAINTENANCE_LATE_HOUR = 5;
@@ -992,7 +1033,11 @@ function renderAcLlm() {
   if (!history) return;
   const live = new Map((status.overview?.llm || []).map(item => [item.name, item]));
   if (acChanged("llm", [history.endpoints, history.from_ms, [...live.values()].map(item => item.circuit_remaining_seconds)])) {
-    const endpoints = [...history.endpoints].sort((a, b) => LLM_ORDER.indexOf(a.endpoint) - LLM_ORDER.indexOf(b.endpoint));
+    const rank = name => {
+      const idx = LLM_ORDER.indexOf(name);
+      return idx === -1 ? LLM_ORDER.length : idx;
+    };
+    const endpoints = [...history.endpoints].sort((a, b) => rank(a.endpoint) - rank(b.endpoint));
     $("#ac-llm").replaceChildren(...endpoints.map(endpoint => {
       const row = el("li");
       const name = el("span", "ac-llm-name", LLM_LABELS[endpoint.endpoint] || endpoint.endpoint);
@@ -1222,6 +1267,7 @@ function runFailures(detail) {
   for (const [id, group] of Object.entries(detail.groups)) {
     if (group.profiles_failed) failures.push(`群 ${groupTitle(id)} 有 ${group.profiles_failed} 份档案整理失败`);
     if (group.notes_failed) failures.push(`群 ${groupTitle(id)} 群志整理失败`);
+    if (group.jargon_failed) failures.push(`群 ${groupTitle(id)} 黑话推断失败 ${group.jargon_failed} 条`);
   }
   for (const [preset, persona] of Object.entries(detail.personas)) {
     if (persona.life_failed) failures.push(`${preset} 人生线整理失败`);
@@ -1235,10 +1281,14 @@ function runFailures(detail) {
 function runSummary(detail) {
   const groups = Object.values(detail.groups);
   const personas = Object.values(detail.personas);
+  const jargonInferred = groups.reduce((sum, group) => sum + (group.jargon_inferred || 0), 0);
+  const jargonPruned = (detail.jargon?.expired || 0) + (detail.jargon?.capped || 0);
   return [
     `档案 ${groups.reduce((sum, group) => sum + group.profiles, 0)} 人`,
     `群志 ${groups.filter(group => group.notes).length} 个`,
     `群层 ${personas.reduce((sum, persona) => sum + persona.groups_updated.length, 0)} 个`,
+    jargonInferred ? `黑话推断 ${jargonInferred}` : "",
+    jargonPruned ? `淘汰黑话 ${jargonPruned}` : "",
     detail.memories ? `删过期 ${detail.memories.deleted} 条` : "",
   ].filter(Boolean).join("，");
 }
@@ -1400,6 +1450,7 @@ function acSection(title, ...children) {
 }
 
 function openAcDialog(title, tagClass, tagText, nodes) {
+  const seq = ++state.dialogSeq;
   $("#detail-title").textContent = title;
   const tag = $("#detail-tag");
   tag.className = `tag ${tagClass}`;
@@ -1409,6 +1460,7 @@ function openAcDialog(title, tagClass, tagText, nodes) {
   $("#raw-section").hidden = true;
   $("#detail-custom").replaceChildren(...nodes);
   if (!$("#detail-dialog").open) $("#detail-dialog").showModal();
+  return seq;
 }
 
 function lookOutcome(look) {
@@ -1439,13 +1491,14 @@ function lookRow(look) {
   return row;
 }
 
-async function appendLooks(groupId, list, more, before) {
+async function appendLooks(groupId, list, more, before, dialogSeq) {
   const params = before ? `?before=${before}` : "";
   const page = await (await api(`/api/autochat/groups/${groupId}/looks${params}`)).json();
+  if (!isDialogCurrent(dialogSeq)) return;
   list.append(...page.items.map(lookRow));
   if (!page.items.length && !before) list.append(el("li", "ac-note", "还没有记录。"));
   more.hidden = !page.next_before;
-  more.onclick = () => appendLooks(groupId, list, more, page.next_before).catch(error => toast(error.message));
+  more.onclick = () => appendLooks(groupId, list, more, page.next_before, dialogSeq).catch(error => toast(error.message));
 }
 
 function tokensTable(data) {
@@ -1472,12 +1525,16 @@ function tokensTable(data) {
 function tokensSection(groupId) {
   const range = el("div", "range");
   const body = el("div", "", "正在加载…");
+  let tokenSeq = 0;
   const load = async hours => {
+    const seq = ++tokenSeq;
     $$("button", range).forEach(button => button.classList.toggle("active", Number(button.dataset.hours) === hours));
     try {
       const data = await (await api(`/api/autochat/groups/${groupId}/tokens?hours=${hours}`)).json();
+      if (seq !== tokenSeq) return;
       body.replaceChildren(tokensTable(data));
     } catch (error) {
+      if (seq !== tokenSeq) return;
       body.replaceChildren(el("p", "ac-note", `进程离线：${error.message}`));
     }
   };
@@ -1496,6 +1553,35 @@ function textBlock(text, empty) {
   return el("p", text ? "ac-prose" : "ac-note", text || empty);
 }
 
+function jargonRow(item) {
+  const row = el("li");
+  const [label, tagClass] = JARGON_STATUS_LABELS[item.status] || [item.status || "未知", "plain"];
+  row.append(
+    el("span", `tag ${tagClass}`, label),
+    el("span", "ac-speaker", item.term),
+    el("span", "", item.meaning),
+    el("span", "ac-dim", `出现 ${item.seen_count} 次`),
+  );
+  return row;
+}
+
+function jargonsSection(jargons) {
+  if (!jargons?.length) return acSection("群黑话", textBlock("", "还没有。"));
+  const list = el("ul", "ac-list");
+  for (const item of jargons.slice(0, JARGON_INITIAL_LIMIT)) list.append(jargonRow(item));
+  const children = [list];
+  if (jargons.length > JARGON_INITIAL_LIMIT) {
+    const expand = el("button", "more-button", `展开全部（共 ${jargons.length} 条）`);
+    expand.type = "button";
+    expand.addEventListener("click", () => {
+      for (const item of jargons.slice(JARGON_INITIAL_LIMIT)) list.append(jargonRow(item));
+      expand.remove();
+    });
+    children.push(expand);
+  }
+  return acSection(`群黑话（${jargons.length}）`, ...children);
+}
+
 async function showAcGroup(groupId) {
   const list = el("ul", "ac-looks");
   const more = el("button", "more-button", "加载更早的决策");
@@ -1503,15 +1589,17 @@ async function showAcGroup(groupId) {
   more.hidden = true;
   const summary = acSection("话题摘要", el("p", "ac-note", "正在加载…"));
   const live = el("div", "ac-detail");
-  openAcDialog(groupTitle(groupId), "", "", [
+  const seq = openAcDialog(groupTitle(groupId), "", "", [
     summary,
     tokensSection(groupId),
     acSection("最近的决策（意愿/门槛）", list, more),
     live,
   ]);
-  appendLooks(groupId, list, more, 0).catch(error => toast(error.message));
+  appendLooks(groupId, list, more, 0, seq).catch(error => toast(error.message));
   try {
     const detail = await (await api(`/api/autochat/groups/${groupId}`)).json();
+    if (!isDialogCurrent(seq)) return;
+    if (detail.group_name) $("#detail-title").textContent = detail.group_name;
     const messages = el("ul", "ac-messages");
     for (const message of detail.messages) {
       const row = el("li", message.self ? "self" : "");
@@ -1548,6 +1636,7 @@ async function showAcGroup(groupId) {
     live.replaceChildren(
       acSection("最近的消息", detail.messages.length ? messages : textBlock("", "还没有消息。")),
       acSection("悬着的事", detail.threads.length ? threads : textBlock("", "没有。")),
+      jargonsSection(detail.jargons),
       acSection("好感前 5", detail.affinity.length ? affinity : textBlock("", "还没有。")),
       acSection(`群里的她${detail.digested_until ? `（整理到 ${detail.digested_until}）` : ""}`, textBlock(detail.persona_group, "还没整理过。")),
       acSection("观察日记", detail.journal.length ? journal : textBlock("", "还没有。")),
@@ -1555,25 +1644,38 @@ async function showAcGroup(groupId) {
       el("p", "ac-note", detail.episodes_until_ms ? `分段整理读到 ${formatTime(detail.episodes_until_ms, false)}` : "分段整理还没开始"),
     );
   } catch (error) {
+    if (!isDialogCurrent(seq)) return;
     summary.replaceWith(el("p", "ac-note", `进程离线，摘要、消息和群里的她要等它恢复才能看：${error.message}`));
   }
+}
+
+function formatJargonCell(group) {
+  const parts = [];
+  if (group.jargon_inferred) parts.push(`推断 ${group.jargon_inferred}`);
+  if (group.jargon_confirmed) parts.push(`确认 ${group.jargon_confirmed}`);
+  if (group.jargon_failed) parts.push(`失败 ${group.jargon_failed}`);
+  return parts.length ? parts.join("，") : "—";
 }
 
 async function showAcRun(run) {
   const detail = run.detail;
   const day = isoDay(run.started_at_ms - DAY_MS);
   const failures = runFailures(detail);
+  const jargonText = detail.jargon
+    ? `淘汰 ${detail.jargon.expired} 条${detail.jargon.capped ? `，裁剪 ${detail.jargon.capped} 条` : ""}`
+    : "无记录";
   const meta = el("dl", "meta");
   for (const [label, value] of [
     ["时间", `${formatTime(run.started_at_ms)} 至 ${timeOfDay(run.finished_at_ms)}（GMT+8）`],
     ["耗时", formatSpan(run.finished_at_ms - run.started_at_ms)],
     ["过期清理", detail.memories ? `删 ${detail.memories.deleted} 条，补算向量 ${detail.memories.filled} 条，还差 ${detail.memories.pending} 条` : "没跑完"],
+    ["黑话清理", jargonText],
     ["悬着的事", detail.threads_forgotten === null ? "没跑完" : `忘掉 ${detail.threads_forgotten} 件`],
   ]) meta.append(el("dt", "", label), el("dd", "", value));
 
   const groups = el("table", "ac-table");
   const head = el("tr");
-  for (const label of ["群", "档案", "群志", "群层"]) head.append(el("th", "", label));
+  for (const label of ["群", "档案", "群志", "群层", "黑话"]) head.append(el("th", "", label));
   groups.append(head);
   const updated = new Set(Object.values(detail.personas).flatMap(persona => persona.groups_updated));
   const blocked = new Set(Object.values(detail.personas).flatMap(persona => persona.groups_blocked));
@@ -1584,6 +1686,7 @@ async function showAcRun(run) {
       el("td", group.profiles_failed ? "ac-warn" : "", `${group.profiles} 人${group.profiles_failed ? `，失败 ${group.profiles_failed}` : ""}`),
       el("td", group.notes_failed ? "ac-warn" : "", group.notes_failed ? "失败" : group.notes ? "已更新" : "不到期"),
       el("td", blocked.has(id) ? "ac-warn" : "", blocked.has(id) ? "失败" : updated.has(id) ? "已更新" : "没变"),
+      el("td", group.jargon_failed ? "ac-warn" : "", formatJargonCell(group)),
     );
     groups.append(row);
   }
@@ -1597,10 +1700,11 @@ async function showAcRun(run) {
   }
   const content = el("div", "ac-detail", "正在加载改动和日记…");
   nodes.push(content);
-  openAcDialog(`${monthDay(run.started_at_ms)} 的整理`, run.status === "ok" ? "success" : "warning", run.status === "ok" ? "正常" : "部分失败", nodes);
+  const seq = openAcDialog(`${monthDay(run.started_at_ms)} 的整理`, run.status === "ok" ? "success" : "warning", run.status === "ok" ? "正常" : "部分失败", nodes);
 
   try {
     const digest = await (await api(`/api/autochat/digest?day=${day}`)).json();
+    if (!isDialogCurrent(seq)) return;
     const changes = el("ul", "ac-list ac-list-stack");
     // The model writes "无" when a rewrite changed nothing worth noting.
     for (const item of digest.life) {
@@ -1617,6 +1721,7 @@ async function showAcRun(run) {
       acSection(`${day} 的观察日记`, journals.children.length ? journals : textBlock("", "这天没有，或者已经过了保留期。")),
     );
   } catch (error) {
+    if (!isDialogCurrent(seq)) return;
     content.replaceChildren(el("p", "ac-note", `进程离线，改动说明和日记要等它恢复才能看：${error.message}`));
   }
 }
@@ -1662,12 +1767,12 @@ function showView(view) {
   $(".pulse").hidden = view === "autochat";
 }
 
-function loadView(view) {
-  if (view === "events") return loadEvents();
-  if (view === "diagnostics") return loadDiagnostics();
+function loadView(view, options = {}) {
+  if (view === "events") return loadEvents(options);
+  if (view === "diagnostics") return loadDiagnostics(options);
   if (view === "storage") return loadStorage();
   if (view === "autochat") return loadAutochat();
-  return loadSystemHistory();
+  return loadSystemHistory(options);
 }
 
 function setLive(ok) {
@@ -1691,7 +1796,8 @@ async function refreshVisibleView() {
       loadSystemStatus(),
       // The sidebar dot needs this on every view; the autochat view loads it itself.
       view === "autochat" ? null : loadAutochatStatus(),
-      loadView(view),
+      Date.now() - state.lastFiltersAt >= FILTER_REFRESH_MS ? loadFilters() : null,
+      loadView(view, { auto: true }),
     ]);
     state.refreshErrorShown = false;
     setLive(true);
@@ -1781,6 +1887,10 @@ function bindEvents() {
     navigator.clipboard.writeText($("#raw-content").textContent)
       .then(() => toast("已复制"))
       .catch(() => toast("复制失败，浏览器没有授予剪贴板权限"));
+  });
+  $("#detail-dialog").addEventListener("close", () => {
+    state.dialogSeq++;
+    state.rawSeq++;
   });
 
   $$("#ac-tabs button").forEach(button => button.addEventListener("click", () => {
